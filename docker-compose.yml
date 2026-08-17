@@ -1,0 +1,117 @@
+version: '3.9'
+
+services:
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: osint
+      POSTGRES_USER: osint
+      POSTGRES_PASSWORD: osint
+    ports:
+      - '5432:5432'
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./infra/db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports:
+      - '6379:6379'
+
+  tor:
+    image: dperson/torproxy
+    restart: unless-stopped
+    ports:
+      - '9050:9050'
+
+  crawler:
+    build:
+      context: ./services/crawler
+    restart: unless-stopped
+    environment:
+      TOR_PROXY_URL: socks5h://tor:9050
+      PLAYWRIGHT_ENABLED: 'true'
+    depends_on:
+      - tor
+    ports:
+      - '8010:8010'
+
+  api:
+    build:
+      context: ./apps/api
+    restart: unless-stopped
+    env_file:
+      - ./apps/api/.env.example
+    environment:
+      DATABASE_URL: postgresql+psycopg://osint:osint@postgres:5432/osint
+      REDIS_URL: redis://redis:6379/0
+      CRAWLER_SERVICE_URL: http://crawler:8010
+      JWT_SECRET_KEY: change-me-in-prod
+      CORS_ORIGINS: http://localhost:5173
+      QUEUE_BACKEND: ${QUEUE_BACKEND:-rq}
+      CELERY_BROKER_URL: ${CELERY_BROKER_URL:-redis://redis:6379/1}
+      CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND:-redis://redis:6379/2}
+      GOOGLE_SAFE_BROWSING_API_KEY: ${GOOGLE_SAFE_BROWSING_API_KEY:-}
+      PHISHTANK_APP_KEY: ${PHISHTANK_APP_KEY:-}
+      SPAMHAUS_API_KEY: ${SPAMHAUS_API_KEY:-}
+    depends_on:
+      - postgres
+      - redis
+      - crawler
+    ports:
+      - '8000:8000'
+
+  worker:
+    build:
+      context: ./apps/api
+    restart: unless-stopped
+    command: python -m app.workers.worker
+    env_file:
+      - ./apps/api/.env.example
+    environment:
+      DATABASE_URL: postgresql+psycopg://osint:osint@postgres:5432/osint
+      REDIS_URL: redis://redis:6379/0
+      CRAWLER_SERVICE_URL: http://crawler:8010
+      JWT_SECRET_KEY: change-me-in-prod
+      QUEUE_BACKEND: rq
+      GOOGLE_SAFE_BROWSING_API_KEY: ${GOOGLE_SAFE_BROWSING_API_KEY:-}
+      PHISHTANK_APP_KEY: ${PHISHTANK_APP_KEY:-}
+      SPAMHAUS_API_KEY: ${SPAMHAUS_API_KEY:-}
+    depends_on:
+      - api
+      - redis
+
+  celery_worker:
+    build:
+      context: ./apps/api
+    restart: unless-stopped
+    command: celery -A app.workers.celery_app.celery_app worker -Q scan --loglevel=INFO
+    env_file:
+      - ./apps/api/.env.example
+    environment:
+      DATABASE_URL: postgresql+psycopg://osint:osint@postgres:5432/osint
+      REDIS_URL: redis://redis:6379/0
+      QUEUE_BACKEND: celery
+      CELERY_BROKER_URL: ${CELERY_BROKER_URL:-redis://redis:6379/1}
+      CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND:-redis://redis:6379/2}
+      CRAWLER_SERVICE_URL: http://crawler:8010
+      JWT_SECRET_KEY: change-me-in-prod
+    depends_on:
+      - api
+      - redis
+
+  web:
+    build:
+      context: ./apps/web
+    restart: unless-stopped
+    environment:
+      VITE_API_URL: http://localhost:8000/api/v1
+    depends_on:
+      - api
+    ports:
+      - '5173:5173'
+
+volumes:
+  postgres_data:
